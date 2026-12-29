@@ -5,7 +5,10 @@ Includes:
 2. Local paper trading simulator (virtual ₹1,00,000, mandatory order confirmation,
    holdings, P&L, trade history, JSON persistence, max trade amount, daily loss
    limit, and emergency stop button — NO real broker connection)
-3. Statistical 5-trading-day price forecast with likely range and walk-forward
+3. Upstox sandbox order ticket (official upstox-python-sdk with sandbox=True only,
+   buy & sell order forms with mandatory Confirm dialog, full response history —
+   NEVER connects to live trading)
+4. Statistical 5-trading-day price forecast with likely range and walk-forward
    backtest compared against the "price stays the same" baseline (estimates only)
 """
 
@@ -67,6 +70,25 @@ from prompts import (
     build_user_message,
     normalize_risk_level,
 )
+from upstox_sandbox import (
+    APP_PASSWORD_ENV,
+    ORDER_TYPES,
+    PRESET_INSTRUMENTS,
+    PRODUCT_OPTIONS,
+    SANDBOX_TOKEN_ENV,
+    SYMBOL_TO_INSTRUMENT_TOKEN,
+    VALIDITY_OPTIONS,
+    SandboxOrderRequest,
+    SandboxOrderResult,
+    get_app_password,
+    get_sandbox_token,
+    is_app_password_configured,
+    is_sdk_installed,
+    is_valid_sandbox_token,
+    place_sandbox_order,
+    validate_order_request,
+    verify_app_password,
+)
 
 load_dotenv()
 
@@ -89,10 +111,11 @@ QUICK_SYMBOLS: Final[list[str]] = [
     "NVDA",
     "MSFT",
 ]
-VIEW_OPTIONS: Final[list[str]] = ["chat", "paper", "forecast"]
+VIEW_OPTIONS: Final[list[str]] = ["chat", "paper", "sandbox", "forecast"]
 VIEW_LABELS: Final[dict[str, str]] = {
     "chat": ":material/chat: Chat assistant",
     "paper": ":material/account_balance_wallet: Paper trading",
+    "sandbox": ":material/science: Upstox sandbox",
     "forecast": ":material/monitoring: Price forecast",
 }
 
@@ -403,6 +426,92 @@ def _confirm_resume_dialog(daily_loss_breached: bool, daily_loss_used: float, li
             st.rerun()
 
 
+@st.dialog("Confirm Upstox sandbox order", width="medium")
+def _confirm_sandbox_order_dialog(order: SandboxOrderRequest) -> None:
+    """Ask the user to explicitly press Confirm before placing a sandbox order."""
+    req = order.normalized()
+    st.warning(
+        f"You are about to send a **{req.transaction_type}** order to the **Upstox Sandbox** "
+        "(`sandbox=True`). This will **never** connect to live trading.",
+        title="Upstox sandbox confirmation",
+    )
+    st.table(
+        req.to_summary_rows(),
+        border="horizontal",
+        alt="Summary of the Upstox sandbox order awaiting confirmation",
+    )
+    errors = validate_order_request(req)
+    for err in errors:
+        st.error(err)
+
+    col_confirm, col_cancel = st.columns(2)
+    with col_confirm:
+        if st.button(
+            f"Confirm {req.transaction_type}",
+            type="primary",
+            icon=":material/check_circle:",
+            disabled=bool(errors),
+            width="stretch",
+            key="sandbox_dialog_confirm_btn",
+        ):
+            with st.spinner("Sending order to Upstox Sandbox (sandbox=True)..."):
+                result = place_sandbox_order(req)
+            st.session_state.sandbox_order_responses.append(result)
+            st.session_state.sandbox_latest_response = result
+            st.rerun()
+    with col_cancel:
+        if st.button(
+            "Cancel",
+            type="secondary",
+            width="stretch",
+            key="sandbox_dialog_cancel_btn",
+        ):
+            st.rerun()
+
+
+def _require_authentication() -> None:
+    """Protect the entire app behind a password read from APP_PASSWORD."""
+    expected_password = get_app_password()
+    if not is_app_password_configured(expected_password):
+        st.title("AI Trading Assistant — Locked")
+        st.error(
+            f"App password is not configured. Set `{APP_PASSWORD_ENV}` in your `.env` file "
+            "(see `.env.example`) and restart Streamlit.",
+            title="APP_PASSWORD required",
+        )
+        st.stop()
+
+    if st.session_state.get("authenticated") is True:
+        return
+
+    _, center_col, _ = st.columns([1, 1.4, 1])
+    with center_col:
+        st.space("large")
+        with st.container(border=True):
+            st.title("AI Trading Assistant")
+            st.caption("Enter the app password (`APP_PASSWORD`) to continue.")
+            with st.form("app_login_form", clear_on_submit=True):
+                entered = st.text_input(
+                    "Password",
+                    type="password",
+                    placeholder="Enter password",
+                    key="app_login_password_input",
+                )
+                submitted = st.form_submit_button(
+                    "Unlock app",
+                    type="primary",
+                    icon=":material/lock_open:",
+                    width="stretch",
+                )
+            if submitted:
+                if verify_app_password(entered, expected_password):
+                    st.session_state.authenticated = True
+                    st.rerun()
+                else:
+                    st.error("Incorrect password. Please try again.")
+    st.stop()
+
+
 # ---------------------------------------------------------------------------
 # Navigation callbacks
 # ---------------------------------------------------------------------------
@@ -413,6 +522,18 @@ def _jump_to_paper_trade(symbol: str) -> None:
     st.session_state.paper_symbol_input = symbol.upper()
     st.session_state.paper_quick_pick = "(custom)"
     st.session_state.active_view = "paper"
+
+
+def _jump_to_sandbox(symbol: str) -> None:
+    """Navigate to Upstox sandbox and prefill instrument token without placing any order."""
+    sym_upper = symbol.upper()
+    token = SYMBOL_TO_INSTRUMENT_TOKEN.get(sym_upper)
+    if token:
+        st.session_state.sandbox_buy_token_input = token
+        st.session_state.sandbox_sell_token_input = token
+        st.session_state.sandbox_buy_preset = "(custom)"
+        st.session_state.sandbox_sell_preset = "(custom)"
+    st.session_state.active_view = "sandbox"
 
 
 def _jump_to_forecast(symbol: str) -> None:
@@ -622,6 +743,22 @@ def _render_sidebar(snapshot: PortfolioSnapshot, api_key: str, model: str) -> st
                 "and restart Streamlit."
             )
 
+        sandbox_token = get_sandbox_token()
+        if is_valid_sandbox_token(sandbox_token):
+            st.success(f"Upstox sandbox token loaded (`sandbox=True`)")
+        else:
+            st.warning(f"Missing `{SANDBOX_TOKEN_ENV}` for Upstox sandbox orders.")
+
+        if st.button(
+            "Lock app",
+            type="secondary",
+            icon=":material/lock:",
+            width="stretch",
+            key="sidebar_lock_app_btn",
+        ):
+            st.session_state.authenticated = False
+            st.rerun()
+
         if st.session_state.active_view == "chat":
             st.divider()
             st.subheader("Try a sample question")
@@ -777,6 +914,14 @@ def _render_chat_view(risk_level: str, api_key: str, model: str) -> None:
                 on_click=_jump_to_paper_trade,
                 args=(last_sym,),
             )
+            if last_sym.upper() in SYMBOL_TO_INSTRUMENT_TOKEN:
+                st.button(
+                    f"Sandbox order {last_sym}",
+                    icon=":material/science:",
+                    key="chat_jump_sandbox",
+                    on_click=_jump_to_sandbox,
+                    args=(last_sym,),
+                )
             st.button(
                 f"Forecast {last_sym}",
                 icon=":material/monitoring:",
@@ -1142,7 +1287,265 @@ def _render_paper_trading_view(
 
 
 # ---------------------------------------------------------------------------
-# View 3: 5-trading-day price forecast & walk-forward backtest
+# View 3: Upstox Sandbox (sandbox=True only — never live trading)
+# ---------------------------------------------------------------------------
+
+
+def _render_sandbox_order_form(side: str, key_prefix: str, ready_to_submit: bool) -> None:
+    """Render a BUY or SELL Upstox Sandbox order form that opens a Confirm dialog."""
+    side_upper = side.upper()
+    preset_labels = ["(custom)"] + list(PRESET_INSTRUMENTS.keys())
+    preset_key = f"{key_prefix}_preset"
+    token_key = f"{key_prefix}_token_input"
+
+    with st.container(border=True):
+        st.subheader(f"{side_upper} order (Sandbox)")
+        preset_choice = st.selectbox(
+            "Select NSE stock preset",
+            options=preset_labels,
+            key=preset_key,
+        )
+        custom_token = st.text_input(
+            "Or enter custom instrument token",
+            key=token_key,
+            disabled=(preset_choice != "(custom)"),
+            help="Upstox format: EXCHANGE_SEGMENT|KEY, e.g. NSE_EQ|INE002A01018.",
+        )
+        instrument_token = (
+            PRESET_INSTRUMENTS[preset_choice]
+            if preset_choice in PRESET_INSTRUMENTS
+            else (custom_token or "").strip()
+        )
+        st.caption(f"Instrument token: `{instrument_token or 'not set'}`")
+
+        with st.form(f"{key_prefix}_order_form"):
+            row1_col1, row1_col2 = st.columns(2)
+            with row1_col1:
+                quantity = st.number_input(
+                    "Quantity",
+                    min_value=1,
+                    max_value=100_000,
+                    value=1,
+                    step=1,
+                    key=f"{key_prefix}_qty",
+                )
+            with row1_col2:
+                product = st.selectbox(
+                    "Product",
+                    options=list(PRODUCT_OPTIONS.keys()),
+                    format_func=lambda k: PRODUCT_OPTIONS[k],
+                    key=f"{key_prefix}_product",
+                )
+
+            row2_col1, row2_col2 = st.columns(2)
+            with row2_col1:
+                order_type = st.selectbox(
+                    "Order type",
+                    options=list(ORDER_TYPES),
+                    key=f"{key_prefix}_order_type",
+                )
+            with row2_col2:
+                validity = st.selectbox(
+                    "Validity",
+                    options=list(VALIDITY_OPTIONS),
+                    key=f"{key_prefix}_validity",
+                )
+
+            row3_col1, row3_col2 = st.columns(2)
+            with row3_col1:
+                price = st.number_input(
+                    "Limit price (₹)",
+                    min_value=0.0,
+                    value=0.0,
+                    step=0.05,
+                    format="%.2f",
+                    help="Used for LIMIT and SL orders. Sent as 0.00 for MARKET / SL-M.",
+                    key=f"{key_prefix}_price",
+                )
+            with row3_col2:
+                trigger_price = st.number_input(
+                    "Trigger price (₹)",
+                    min_value=0.0,
+                    value=0.0,
+                    step=0.05,
+                    format="%.2f",
+                    help="Used for SL and SL-M orders. Sent as 0.00 otherwise.",
+                    key=f"{key_prefix}_trigger_price",
+                )
+
+            row4_col1, row4_col2 = st.columns(2)
+            with row4_col1:
+                disclosed_qty = st.number_input(
+                    "Disclosed quantity",
+                    min_value=0,
+                    max_value=100_000,
+                    value=0,
+                    step=1,
+                    key=f"{key_prefix}_disclosed_qty",
+                )
+            with row4_col2:
+                tag = st.text_input(
+                    "Order tag (optional)",
+                    value=f"chat_{side_upper.lower()}",
+                    max_chars=20,
+                    key=f"{key_prefix}_tag",
+                )
+
+            is_amo = st.checkbox(
+                "After-market order (AMO)",
+                value=False,
+                key=f"{key_prefix}_is_amo",
+            )
+
+            review_clicked = st.form_submit_button(
+                f"Review {side_upper} order",
+                type="primary" if side_upper == "BUY" else "secondary",
+                icon=":material/fact_check:",
+                width="stretch",
+                disabled=not ready_to_submit,
+            )
+
+        if review_clicked:
+            order_req = SandboxOrderRequest(
+                transaction_type=side_upper,
+                instrument_token=instrument_token,
+                quantity=int(quantity),
+                product=str(product),
+                order_type=str(order_type),
+                validity=str(validity),
+                price=float(price),
+                trigger_price=float(trigger_price),
+                disclosed_quantity=int(disclosed_qty),
+                is_amo=bool(is_amo),
+                tag=str(tag),
+            )
+            errors = validate_order_request(order_req)
+            if errors:
+                for err in errors:
+                    st.error(err)
+            else:
+                _confirm_sandbox_order_dialog(order_req)
+
+
+def _render_sandbox_response_body(result: SandboxOrderResult) -> None:
+    """Render a single Upstox Sandbox order result and its full API response."""
+    if result.ok:
+        st.success(result.message)
+    else:
+        detail = f" — {result.error_detail}" if result.error_detail else ""
+        st.error(f"{result.message}{detail}")
+
+    req = result.request
+    st.caption(
+        f"Time: **{result.timestamp}**  •  Environment: **sandbox=True**  •  "
+        f"{req.get('transaction_type', '')} **{req.get('quantity', '')}** × "
+        f"`{req.get('instrument_token', '')}` ({req.get('order_type', '')}, "
+        f"{req.get('product', '')}, {req.get('validity', '')})"
+    )
+    if result.response_data is not None:
+        st.markdown("**Order API response:**")
+        if isinstance(result.response_data, (dict, list)):
+            st.json(result.response_data)
+        else:
+            st.code(str(result.response_data))
+    else:
+        st.caption("No response payload returned.")
+
+
+def _render_sandbox_view() -> None:
+    """Render the Upstox Sandbox buy/sell order forms and full response history."""
+    st.info(
+        "Connected exclusively to the **Upstox Sandbox** using the official "
+        "`upstox-python-sdk` with `Configuration(sandbox=True)`. "
+        "Every order opens a confirmation dialog and is sent **only after you press Confirm**. "
+        "**Never connects to live trading.**",
+        title="Upstox Sandbox mode (sandbox=True)",
+    )
+
+    sdk_ok = is_sdk_installed()
+    token_ok = is_valid_sandbox_token(get_sandbox_token())
+
+    s1, s2, s3 = st.columns(3)
+    s1.metric("Environment", "SANDBOX", delta="sandbox=True enforced", delta_color="off")
+    s2.metric(
+        "upstox-python-sdk",
+        "Installed" if sdk_ok else "Missing",
+        delta="Ready" if sdk_ok else "Run pip install -r requirements.txt",
+        delta_color="normal" if sdk_ok else "inverse",
+    )
+    s3.metric(
+        SANDBOX_TOKEN_ENV,
+        "Configured" if token_ok else "Not set",
+        delta="Loaded from env" if token_ok else "Add to .env",
+        delta_color="normal" if token_ok else "inverse",
+    )
+
+    if not sdk_ok:
+        st.error(
+            "`upstox-python-sdk` is not installed in this Python environment. "
+            "Install dependencies with `pip install -r requirements.txt` and restart Streamlit."
+        )
+    if not token_ok:
+        st.warning(
+            f"`{SANDBOX_TOKEN_ENV}` is missing or still a placeholder. "
+            "Add your Upstox **Sandbox** access token to `.env` (never use a live token) "
+            "and restart Streamlit."
+        )
+
+    ready = sdk_ok and token_ok
+
+    buy_col, sell_col = st.columns(2, vertical_alignment="top")
+    with buy_col:
+        _render_sandbox_order_form("BUY", "sandbox_buy", ready_to_submit=ready)
+    with sell_col:
+        _render_sandbox_order_form("SELL", "sandbox_sell", ready_to_submit=ready)
+
+    st.divider()
+    header_col, clear_col = st.columns([4, 1], vertical_alignment="center")
+    with header_col:
+        st.subheader("Order responses")
+    responses: list[SandboxOrderResult] = st.session_state.sandbox_order_responses
+    with clear_col:
+        if responses and st.button(
+            "Clear log",
+            icon=":material/delete_sweep:",
+            type="secondary",
+            width="stretch",
+            key="sandbox_clear_responses_btn",
+        ):
+            st.session_state.sandbox_order_responses = []
+            st.session_state.sandbox_latest_response = None
+            st.rerun()
+
+    if not responses:
+        st.caption(
+            "No sandbox orders submitted yet in this session. "
+            "Fill in a BUY or SELL form above, review it, and press **Confirm** to see the response here."
+        )
+        return
+
+    latest: SandboxOrderResult = responses[-1]
+    with st.container(border=True):
+        st.markdown("#### Latest order response")
+        _render_sandbox_response_body(latest)
+
+    if len(responses) > 1:
+        st.markdown(f"#### All responses ({len(responses)})")
+        for idx, resp in enumerate(reversed(responses), start=1):
+            req = resp.request
+            status_tag = "OK" if resp.ok else "ERROR"
+            label = (
+                f"[{status_tag}] {resp.timestamp} — {req.get('transaction_type', '')} "
+                f"{req.get('quantity', '')} × {req.get('instrument_token', '')}"
+            )
+            if resp.order_ids:
+                label += f" — ID: {', '.join(resp.order_ids)}"
+            with st.expander(label, expanded=(idx == 1)):
+                _render_sandbox_response_body(resp)
+
+
+# ---------------------------------------------------------------------------
+# View 4: 5-trading-day price forecast & walk-forward backtest
 # ---------------------------------------------------------------------------
 
 
@@ -1553,6 +1956,13 @@ def _init_session_state() -> None:
     st.session_state.setdefault("paper_order_side", "BUY")
     st.session_state.setdefault("forecast_symbol_input", "RELIANCE.NS")
     st.session_state.setdefault("live_prices_inr", {})
+    st.session_state.setdefault("authenticated", False)
+    st.session_state.setdefault("sandbox_buy_preset", "(custom)")
+    st.session_state.setdefault("sandbox_sell_preset", "(custom)")
+    st.session_state.setdefault("sandbox_buy_token_input", "NSE_EQ|INE002A01018")
+    st.session_state.setdefault("sandbox_sell_token_input", "NSE_EQ|INE002A01018")
+    st.session_state.setdefault("sandbox_order_responses", [])
+    st.session_state.setdefault("sandbox_latest_response", None)
     if "portfolio" not in st.session_state:
         state, load_warn = load_portfolio(DEFAULT_PORTFOLIO_PATH)
         st.session_state.portfolio = state
@@ -1567,6 +1977,7 @@ def main() -> None:
         layout="wide",
     )
     _init_session_state()
+    _require_authentication()
 
     api_key = os.getenv("ANTHROPIC_API_KEY", "").strip()
     model = os.getenv("ANTHROPIC_MODEL", DEFAULT_MODEL).strip() or DEFAULT_MODEL
@@ -1590,8 +2001,9 @@ def main() -> None:
 
     # Top disclaimers & emergency status banners
     st.warning(
-        f"**{DISCLAIMER}** Paper trading uses virtual ₹1,00,000 only — no real broker is "
-        "connected. Price forecasts are statistical estimates, never guarantees."
+        f"**{DISCLAIMER}** Paper trading uses virtual ₹1,00,000 locally. Upstox integration "
+        "is locked strictly to the **Sandbox** (`sandbox=True`) and never connects to live trading. "
+        "Price forecasts are statistical estimates, never guarantees."
     )
     if st.session_state.get("portfolio_load_warning"):
         st.warning(st.session_state.portfolio_load_warning)
@@ -1624,6 +2036,8 @@ def main() -> None:
         _render_chat_view(risk_level=risk_level, api_key=api_key, model=model)
     elif active_view == "paper":
         _render_paper_trading_view(snapshot=snapshot, price_errors=price_errors)
+    elif active_view == "sandbox":
+        _render_sandbox_view()
     else:
         _render_forecast_view()
 
